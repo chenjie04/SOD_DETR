@@ -18,6 +18,8 @@ except Exception:
     from torch.nn.functional import scaled_dot_product_attention as sdpa
     logger.warning("FlashAttention is not available on this device. Using scaled_dot_product_attention instead.")
 
+USE_FLASH_ATTN = False # 难道半精度会影响检测性能？先不要用了
+
 def make_divisible(x: float,
                    widen_factor: float = 1.0,
                    divisor: int = 8) -> int:
