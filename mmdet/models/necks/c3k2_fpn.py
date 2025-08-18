@@ -54,7 +54,6 @@ class C3k2FPN(BaseModule):
         in_channels: List[int],
         num_blocks: int = 2,
         deepen_factor: float = 1.0,
-        widen_factor: float = 1.0,
         c3k: bool = False,
         upsample_feats_cat_first: bool = True,
         init_cfg=None,
@@ -63,7 +62,6 @@ class C3k2FPN(BaseModule):
         self.in_channels = in_channels
         self.num_blocks = num_blocks
         self.deepen_factor = deepen_factor
-        self.widen_factor = widen_factor
         self.c3k = c3k
         self.upsample_feats_cat_first = upsample_feats_cat_first
 
@@ -88,10 +86,8 @@ class C3k2FPN(BaseModule):
             nn.Module: The top down layer.
         """
         return C3k2(
-            c1=make_divisible(
-                (self.in_channels[idx - 1] + self.in_channels[idx]), self.widen_factor
-            ),
-            c2=make_divisible(self.in_channels[idx - 1], self.widen_factor),
+            c1=int(self.in_channels[idx - 1] + self.in_channels[idx]),
+            c2=int(self.in_channels[idx - 1]),
             n=make_round(self.num_blocks, self.deepen_factor),
             c3k=self.c3k,
         )
@@ -102,6 +98,8 @@ class C3k2FPN(BaseModule):
                  (512, 40, 40),
                  (512, 20, 20)]
         """
+        # for idx in range(len(inputs)):
+        #     print(inputs[idx].shape)
         assert len(inputs) == len(self.in_channels)
         # top-down path
         outs = [inputs[-1]]

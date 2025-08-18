@@ -36,7 +36,6 @@ model = dict(
         in_channels=[512, 512, 512],
         num_blocks=2,
         deepen_factor=1.0,
-        widen_factor=1.0,
         c3k=False,
     ),  # [(512, 80, 80), (512, 40, 40), (512, 20, 20)] 但是head里面只用第一个特征图
     bbox_head=dict(
