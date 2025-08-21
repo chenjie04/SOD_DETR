@@ -5,20 +5,6 @@ import torch.nn as nn
 import logging
 logger = logging.getLogger(__name__)
 
-USE_FLASH_ATTN = False
-try:
-    import torch
-    if torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 8:  # Ampere or newer
-        from flash_attn.flash_attn_interface import flash_attn_func
-        USE_FLASH_ATTN = True
-    else:
-        from torch.nn.functional import scaled_dot_product_attention as sdpa
-        logger.warning("FlashAttention is not available on this device. Using scaled_dot_product_attention instead.")
-except Exception:
-    from torch.nn.functional import scaled_dot_product_attention as sdpa
-    logger.warning("FlashAttention is not available on this device. Using scaled_dot_product_attention instead.")
-
-USE_FLASH_ATTN = False # 难道半精度会影响检测性能？先不要用了
 
 def make_divisible(x: float,
                    widen_factor: float = 1.0,
@@ -253,23 +239,10 @@ class Attention(nn.Module):
         q, k, v = qkv.view(B, self.num_heads, self.key_dim * 2 + self.head_dim, N).split(
             [self.key_dim, self.key_dim, self.head_dim], dim=2
         )
-        # q, k, v 现在的形状是 [B, self.num_heads, self.head_dim, N]
-        if x.is_cuda and USE_FLASH_ATTN:
-            q = q.permute(0, 3, 1, 2) # [B, N, self.num_heads, self.head_dim]
-            k = k.permute(0, 3, 1, 2)
-            v = v.permute(0, 3, 1, 2)
-            
-            x = flash_attn_func(
-                q.contiguous().half(), # FlashAttention only support fp16 and bf16 data type
-                k.contiguous().half(),
-                v.contiguous().half()
-            ).to(q.dtype)
-            v = v.permute(0, 2, 3, 1)
-            x = x.permute(0, 2, 3, 1).view(B,C,H,W) + self.pe(v.reshape(B, C, H, W))
-        else:
-            attn = (q.transpose(-2, -1) @ k) * self.scale
-            attn = attn.softmax(dim=-1)
-            x = (v @ attn.transpose(-2, -1)).view(B, C, H, W) + self.pe(v.reshape(B, C, H, W))
+        
+        attn = (q.transpose(-2, -1) @ k) * self.scale
+        attn = attn.softmax(dim=-1)
+        x = (v @ attn.transpose(-2, -1)).view(B, C, H, W) + self.pe(v.reshape(B, C, H, W))
 
         x = self.proj(x)
         return x

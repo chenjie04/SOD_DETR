@@ -46,7 +46,7 @@ model = dict(
         num_classes=80,
         in_channels=128,
         num_queries=100,
-        stride=8,
+        strides=[8],
         positional_encoding=dict(num_feats=64, normalize=True),
         center_sampling=True,
         center_sample_radius=1.5,
@@ -101,14 +101,13 @@ train_pipeline = [
     dict(type="YOLOXHSVRandomAug"),
     dict(type="RandomFlip", prob=0.5),
     dict(type="Pad", size=(640, 640), pad_val=dict(img=(114, 114, 114))),
-    # N-Scale 模型关闭 MixUp
-    # dict(
-    #     type="CachedMixUp",
-    #     img_scale=(640, 640),
-    #     ratio_range=(1.0, 1.0),
-    #     max_cached_images=20,
-    #     pad_val=(114, 114, 114),
-    # ),
+    dict(
+        type="CachedMixUp",
+        img_scale=(640, 640),
+        ratio_range=(1.0, 1.0),
+        max_cached_images=20,
+        pad_val=(114, 114, 114),
+    ),
     dict(type="PackDetInputs"),
 ]
 
@@ -139,8 +138,11 @@ test_pipeline = [
 train_dataloader = dict(
     batch_size=32,
     num_workers=10,
-    batch_sampler=None,
+    sampler=dict(type='DefaultSampler', shuffle=True),
+    batch_sampler=dict(type='AspectRatioBatchSampler'),
     pin_memory=True,
+    persistent_workers=True,
+    prefetch_factor=32,
     dataset=dict(pipeline=train_pipeline),
 )
 val_dataloader = dict(
@@ -165,7 +167,7 @@ test_evaluator = val_evaluator
 # optimizer
 optim_wrapper = dict(
     _delete_=True,
-    type="OptimWrapper",
+    type="AmpOptimWrapper",
     optimizer=dict(type="AdamW", lr=base_lr, weight_decay=0.05),
     paramwise_cfg=dict(norm_decay_mult=0, bias_decay_mult=0, bypass_duplicate=True),
 )

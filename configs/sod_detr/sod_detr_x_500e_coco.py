@@ -46,7 +46,7 @@ model = dict(
         num_classes=80,
         in_channels=768,
         num_queries=100,
-        stride=8,
+        strides=[8],
         positional_encoding=dict(num_feats=384, normalize=True),
         center_sampling=True,
         center_sample_radius=1.5,

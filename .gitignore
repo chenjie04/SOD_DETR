@@ -126,3 +126,5 @@ flash-attention/
 mmcv-2.1.0/
 mmengine/
 data/
+software/
+checkpoints/

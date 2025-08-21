@@ -1,7 +1,4 @@
-from json import encoder
-from networkx import center
-from typing import Dict, Tuple
-from tomlkit import key
+from typing import Dict, Tuple, List, Sequence, Union
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -10,8 +7,8 @@ from torch import Tensor
 from mmdet.registry import MODELS
 from mmengine.model import BaseModule, ModuleList
 from mmdet.models.layers import SinePositionalEncoding
-from mmdet.models.utils import unpack_gt_instances
-from mmdet.models.task_modules.prior_generators import PointGenerator
+from mmdet.models.utils import unpack_gt_instances, multi_apply
+from mmdet.models.task_modules.prior_generators import MlvlPointGenerator
 from mmdet.structures.det_data_sample import InstanceData
 from mmdet.utils import (
     OptMultiConfig,
@@ -25,7 +22,7 @@ from mmcv.cnn import build_norm_layer
 from mmcv.cnn.bricks.transformer import FFN, MultiheadAttention
 
 INF = 1e8
-
+StrideType = Union[Sequence[int], Sequence[Tuple[int, int]]]
 
 def _sigmoid(x):
     y = torch.clamp(x.sigmoid_(), min=1e-4, max=1 - 1e-4)
@@ -49,7 +46,7 @@ class SODDetrHead(BaseModule):
         in_channels: int = 256,
         num_queries: int = 100,
         num_query_patterns: int = 3,
-        stride: int = 8,
+        strides: StrideType = (8),
         positional_encoding: ConfigType = dict(num_feats=128, normalize=True),
         center_sampling: bool = False,
         center_sample_radius: float = 1.5,
@@ -106,8 +103,8 @@ class SODDetrHead(BaseModule):
 
         self.centerness = nn.Conv2d(in_channels, 1, kernel_size=3, padding=1)
         self.loss_centerness = MODELS.build(loss_centerness)
-        self.prior_generator = PointGenerator()
-        self.stride = stride
+        self.prior_generator = MlvlPointGenerator(strides)
+        self.strides = strides
 
         self.encoder = SODDETREncoder(**self.encoder_cfg)
 
@@ -199,6 +196,7 @@ class SODDetrHead(BaseModule):
         feat = feats[0]
         encoder_inputs_dict, centerness_map = self.pre_encoder(feat, batch_data_samples)
         encoder_outputs = self.encoder(encoder_inputs_dict)
+        encoder_outputs = encoder_outputs.unsqueeze(0)
         layers_cls_scores, layers_bbox_preds = self.decode_head(encoder_outputs)
         # print(f"layers_cls_scores: {layers_cls_scores.shape}")
         # print(f"layers_bbox_preds: {layers_bbox_preds.shape}")
@@ -208,9 +206,11 @@ class SODDetrHead(BaseModule):
         feat = feats[0]
         encoder_inputs_dict, centerness_map = self.pre_encoder(feat, batch_data_samples)
         encoder_outputs = self.encoder(encoder_inputs_dict)
+        encoder_outputs = encoder_outputs.unsqueeze(0)
+        # print(f"encoder_outputs: {encoder_outputs.shape}")
         losses = self.decode_head.loss(encoder_outputs, batch_data_samples)
 
-        loss_centerness = self.compute_centerness_loss(centerness_map)
+        loss_centerness = self.compute_centerness_loss(centerness_map, batch_data_samples)
 
         losses.update(dict(loss_centerness=loss_centerness))
         return losses
@@ -221,12 +221,14 @@ class SODDetrHead(BaseModule):
         # 计算centerness loss
         unpacked_gt = unpack_gt_instances(batch_data_samples)
         (batch_gt_instances, batch_gt_instances_ignore, batch_img_metas) = unpacked_gt
-        featmap_size = centerness_map.size()[-2:]
+        featmap_size = [centerness_map.size()[-2:]]
         points = self.prior_generator.grid_priors(
-            featmap_size=featmap_size, stride=self.stride, device=centerness_map.device
+            featmap_sizes=featmap_size, dtype=centerness_map.dtype, device=centerness_map.device
         )
         #
         labels, bbox_targets = self.get_targets(points, batch_gt_instances)
+        labels = torch.cat(labels)
+        bbox_targets = torch.cat(bbox_targets)
 
         # FG cat_id: [0, num_classes -1], BG cat_id: num_classes
         bg_class_ind = self.num_classes
@@ -267,41 +269,90 @@ class SODDetrHead(BaseModule):
         return losses, predictions
 
     def predict(
-        self, feat: Tensor, batch_data_samples: SampleList, rescale: bool = True
+        self, feats: Tensor, batch_data_samples: SampleList, rescale: bool = True
     ) -> InstanceList:
+        feat = feats[0]
         encoder_inputs_dict, centerness_map = self.pre_encoder(feat, batch_data_samples)
         encoder_outputs = self.encoder(encoder_inputs_dict)
-
+        encoder_outputs = encoder_outputs.unsqueeze(0)
         predictions = self.decode_head.predict(
             encoder_outputs, batch_data_samples, rescale
         )
 
         return predictions
-
+    
     def get_targets(
-        self,
-        points: Tensor,
-        gt_instances: InstanceData,
-    ) -> Tuple[Tensor, Tensor]:
+            self, points: List[Tensor], batch_gt_instances: InstanceList
+    ) -> Tuple[List[Tensor], List[Tensor]]:
+        """Compute regression, classification and centerness targets for points
+        in multiple images.
+
+        Args:
+            points (list[Tensor]): Points of each fpn level, each has shape
+                (num_points, 2).
+            batch_gt_instances (list[:obj:`InstanceData`]): Batch of
+                gt_instance.  It usually includes ``bboxes`` and ``labels``
+                attributes.
+
+        Returns:
+            tuple: Targets of each level.
+
+            - concat_lvl_labels (list[Tensor]): Labels of each level.
+            - concat_lvl_bbox_targets (list[Tensor]): BBox targets of each \
+            level.
+        """
+    
+        num_levels = len(points) # 我这里应该是1
+        
+        concat_points = torch.cat(points, dim=0)
+
+        # the number of points per img, per lvl
+        num_points = [center.size(0) for center in points]
+
+        # get labels and bbox_targets of each image
+        labels_list, bbox_targets_list = multi_apply(
+            self._get_targets_single,
+            batch_gt_instances,
+            points=concat_points,
+            num_points_per_lvl=num_points)
+
+        # split to per img, per level
+        labels_list = [labels.split(num_points, 0) for labels in labels_list]
+        bbox_targets_list = [
+            bbox_targets.split(num_points, 0)
+            for bbox_targets in bbox_targets_list
+        ]
+
+        # concat per level image
+        concat_lvl_labels = []
+        concat_lvl_bbox_targets = []
+        for i in range(num_levels):
+            concat_lvl_labels.append(
+                torch.cat([labels[i] for labels in labels_list]))
+            bbox_targets = torch.cat(
+                [bbox_targets[i] for bbox_targets in bbox_targets_list])
+            concat_lvl_bbox_targets.append(bbox_targets)
+        return concat_lvl_labels, concat_lvl_bbox_targets
+
+    def _get_targets_single(
+            self, gt_instances: InstanceData, points: Tensor,
+            num_points_per_lvl: List[int]) -> Tuple[Tensor, Tensor]:
+        """Compute regression and classification targets for a single image."""
         num_points = points.size(0)
         num_gts = len(gt_instances)
-        gt_bboxes = gt_instances.bboxes  # (num_gts, 4)
+        gt_bboxes = gt_instances.bboxes
         gt_labels = gt_instances.labels
 
         if num_gts == 0:
-            return gt_labels.new_full(
-                (num_points,), self.num_classes
-            ), gt_bboxes.new_zeros((num_points, 4))
+            return gt_labels.new_full((num_points,), self.num_classes), \
+                   gt_bboxes.new_zeros((num_points, 4))
 
         areas = (gt_bboxes[:, 2] - gt_bboxes[:, 0]) * (
-            gt_bboxes[:, 3] - gt_bboxes[:, 1]
-        )
+            gt_bboxes[:, 3] - gt_bboxes[:, 1])
+        # TODO: figure out why these two are different
+        # areas = areas[None].expand(num_points, num_gts)
         areas = areas[None].repeat(num_points, 1)
-
-        # 每个点都有可能匹配任意一个GT
         gt_bboxes = gt_bboxes[None].expand(num_points, num_gts, 4)
-
-        # 以特征图每个点为中心，计算其到上下左右的距离
         xs, ys = points[:, 0], points[:, 1]
         xs = xs[:, None].expand(num_points, num_gts)
         ys = ys[:, None].expand(num_points, num_gts)
@@ -318,36 +369,35 @@ class SODDetrHead(BaseModule):
             center_xs = (gt_bboxes[..., 0] + gt_bboxes[..., 2]) / 2
             center_ys = (gt_bboxes[..., 1] + gt_bboxes[..., 3]) / 2
             center_gts = torch.zeros_like(gt_bboxes)
+            stride = center_xs.new_zeros(center_xs.shape)
 
-            stride = center_xs.new_zeros(center_xs.shape)  # (num_points,)
-            stride[:] = [self.stride * radius] * len(stride)
+            # project the points on current lvl back to the `original` sizes
+            lvl_begin = 0
+            for lvl_idx, num_points_lvl in enumerate(num_points_per_lvl):
+                lvl_end = lvl_begin + num_points_lvl
+                stride[lvl_begin:lvl_end] = self.strides[lvl_idx] * radius
+                lvl_begin = lvl_end
 
             x_mins = center_xs - stride
             y_mins = center_ys - stride
             x_maxs = center_xs + stride
             y_maxs = center_ys + stride
-            center_gts[..., 0] = torch.where(
-                x_mins > gt_bboxes[..., 0], x_mins, gt_bboxes[..., 0]
-            )
-            center_gts[..., 1] = torch.where(
-                y_mins > gt_bboxes[..., 1], y_mins, gt_bboxes[..., 1]
-            )
-            center_gts[..., 2] = torch.where(
-                x_maxs > gt_bboxes[..., 2], gt_bboxes[..., 2], x_maxs
-            )
-            center_gts[..., 3] = torch.where(
-                y_maxs > gt_bboxes[..., 3], gt_bboxes[..., 3], y_maxs
-            )
+            center_gts[..., 0] = torch.where(x_mins > gt_bboxes[..., 0],
+                                             x_mins, gt_bboxes[..., 0])
+            center_gts[..., 1] = torch.where(y_mins > gt_bboxes[..., 1],
+                                             y_mins, gt_bboxes[..., 1])
+            center_gts[..., 2] = torch.where(x_maxs > gt_bboxes[..., 2],
+                                             gt_bboxes[..., 2], x_maxs)
+            center_gts[..., 3] = torch.where(y_maxs > gt_bboxes[..., 3],
+                                             gt_bboxes[..., 3], y_maxs)
 
             cb_dist_left = xs - center_gts[..., 0]
             cb_dist_right = center_gts[..., 2] - xs
             cb_dist_top = ys - center_gts[..., 1]
             cb_dist_bottom = center_gts[..., 3] - ys
             center_bbox = torch.stack(
-                (cb_dist_left, cb_dist_top, cb_dist_right, cb_dist_bottom), -1
-            )
+                (cb_dist_left, cb_dist_top, cb_dist_right, cb_dist_bottom), -1)
             inside_gt_bbox_mask = center_bbox.min(-1)[0] > 0
-
         else:
             # condition1: inside a gt bbox
             inside_gt_bbox_mask = bbox_targets.min(-1)[0] > 0
